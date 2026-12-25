@@ -1,9 +1,9 @@
-use crate::index::{discover_and_sort_files, index_files, IndexProgress, IndexState, SessionIndex};
+use crate::index::{Changes, FileState, IndexProgress, IndexState, SessionIndex};
 use crate::parser;
 use crate::session::{SearchResult, Session};
 use anyhow::Result;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,7 +28,30 @@ pub enum SearchScope {
     Folder(String),
 }
 
+/// Only the selected session is retained. Layout, highlights and hit testing
+/// still use the current query, dimensions, scroll and expansion state.
+#[derive(Default)]
+pub(crate) struct PreviewCache(Option<(FileState, Session)>);
+
+impl PreviewCache {
+    pub(crate) fn get_or_load(
+        &mut self,
+        path: &Path,
+        load: impl FnOnce(&Path) -> Result<(FileState, Session)>,
+    ) -> Option<&Session> {
+        if !self
+            .0
+            .as_ref()
+            .is_some_and(|(version, session)| session.file_path == path && version.is_current(path))
+        {
+            self.0 = load(path).ok();
+        }
+        self.0.as_ref().map(|(_, session)| session)
+    }
+}
+
 pub struct App {
+    pub(crate) preview: PreviewCache,
     /// Current search query
     pub query: String,
     /// Cursor position in query (char index)
@@ -87,10 +110,12 @@ pub struct App {
 
 impl App {
     pub fn new(initial_query: String) -> Result<Self> {
-        // Allow override for testing
-        let cache_dir = std::env::var("RECALL_HOME_OVERRIDE")
-            .map(|h| PathBuf::from(h).join(".cache").join("recall"))
-            .unwrap_or_else(|_| {
+        // Capture the source and cache roots together, never in the worker.
+        let override_home = std::env::var_os("RECALL_HOME_OVERRIDE").map(PathBuf::from);
+        let home = override_home.clone().or_else(dirs::home_dir);
+        let cache_dir = override_home
+            .map(|h| h.join(".cache").join("recall"))
+            .unwrap_or_else(|| {
                 dirs::cache_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join("recall")
@@ -110,9 +135,8 @@ impl App {
 
         // Start background indexing
         let (tx, rx) = mpsc::channel();
-        let index_path_clone = index_path.clone();
         thread::spawn(move || {
-            background_index(index_path_clone, state_path, tx);
+            background_index(home, index_path, state_path, tx);
         });
 
         let initial_cursor = initial_query.chars().count();
@@ -122,6 +146,7 @@ impl App {
             results: Vec::new(),
             selected: 0,
             list_scroll: 0,
+            preview: PreviewCache::default(),
             preview_scroll: 0,
             focused_message: None,
             expanded_messages: HashSet::new(),
@@ -155,11 +180,11 @@ impl App {
     }
 
     /// Check for indexing updates (call this in the main loop)
-    pub fn poll_index_updates(&mut self) {
+    pub fn poll_index_updates(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
 
         let Some(rx) = &self.index_rx else {
-            return;
+            return false;
         };
 
         // Collect messages, tracking if channel was disconnected
@@ -176,6 +201,7 @@ impl App {
             }
         }
 
+        let changed = !messages.is_empty() || channel_disconnected;
         let mut should_close_rx = false;
         let mut needs_reload = false;
         let mut needs_search = false;
@@ -199,6 +225,9 @@ impl App {
                     needs_search = true;
                 }
                 IndexMsg::Error(err) => {
+                    // Earlier batches may have committed before the failure.
+                    needs_reload = true;
+                    needs_search = true;
                     self.index_error = Some(err);
                     self.status = Some("Index error • Ctrl+C for details".to_string());
                     self.indexing = false;
@@ -224,6 +253,7 @@ impl App {
         if should_close_rx {
             self.index_rx = None;
         }
+        changed
     }
 
     /// Perform a search (or show recent sessions if query is empty)
@@ -392,11 +422,13 @@ impl App {
     }
 
     /// Check if debounce period has elapsed and trigger search if needed
-    pub fn maybe_search(&mut self) {
+    pub fn maybe_search(&mut self) -> bool {
         if self.search_pending && self.last_input.elapsed() >= SEARCH_DEBOUNCE {
             self.search_pending = false;
             let _ = self.search();
+            return true;
         }
+        false
     }
 
     /// Force any pending search to run immediately (for tests)
@@ -540,79 +572,44 @@ impl App {
 }
 
 /// Background indexing function
-fn background_index(index_path: PathBuf, state_path: PathBuf, tx: Sender<IndexMsg>) {
-    let index = match SessionIndex::open_or_create(&index_path) {
-        Ok(idx) => idx,
-        Err(e) => {
-            let _ = tx.send(IndexMsg::Error(format!("Failed to open index: {}", e)));
-            return;
-        }
-    };
-    let mut state = match IndexState::load(&state_path) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = tx.send(IndexMsg::Error(format!("Failed to load index state: {}", e)));
-            return;
-        }
-    };
+fn background_index(
+    home: Option<PathBuf>,
+    index_path: PathBuf,
+    state_path: PathBuf,
+    tx: Sender<IndexMsg>,
+) {
+    let result = (|| -> Result<usize> {
+        let index = SessionIndex::open_or_create(&index_path)?;
+        let mut state = IndexState::load(&state_path)?;
+        let mut changes = Changes::scan(&state, home.as_deref(), true);
 
-    // Discover and sort files by mtime (most recent first)
-    let files = discover_and_sort_files();
-
-    let files_to_index: Vec<_> = files
-        .iter()
-        .filter(|f| state.needs_reindex(f))
-        .cloned()
-        .collect();
-
-    if files_to_index.is_empty() {
-        let _ = tx.send(IndexMsg::Done {
-            total_sessions: files.len(),
+        // Progress callback sends to channel
+        let tx_progress = tx.clone();
+        let on_progress = Box::new(move |p: IndexProgress| {
+            let _ = tx_progress.send(IndexMsg::Progress {
+                indexed: p.indexed,
+                total: p.total,
+            });
         });
-        return;
-    }
 
-    let mut writer = match index.writer() {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = tx.send(IndexMsg::Error(format!("Failed to create index writer: {}", e)));
-            return;
-        }
-    };
-
-    // Progress callback sends to channel
-    let tx_progress = tx.clone();
-    let on_progress = Box::new(move |p: IndexProgress| {
-        let _ = tx_progress.send(IndexMsg::Progress {
-            indexed: p.indexed,
-            total: p.total,
+        // Reload callback sends to channel
+        let tx_reload = tx.clone();
+        let on_reload = Box::new(move || {
+            let _ = tx_reload.send(IndexMsg::NeedsReload);
         });
-    });
 
-    // Reload callback sends to channel
-    let tx_reload = tx.clone();
-    let on_reload = Box::new(move || {
-        let _ = tx_reload.send(IndexMsg::NeedsReload);
-    });
-
-    let result = index_files(
-        &index,
-        &mut writer,
-        &mut state,
-        &files_to_index,
-        Some(on_progress),
-        Some(on_reload),
-    );
-
-    if let Err(e) = result {
-        let _ = tx.send(IndexMsg::Error(format!("Indexing failed: {}", e)));
-        return;
-    }
-
-    let _ = state.save(&state_path);
-
-    let _ = tx.send(IndexMsg::Done {
-        total_sessions: files.len(),
+        changes.apply(
+            &index,
+            &mut state,
+            &state_path,
+            Some(on_progress),
+            Some(on_reload),
+        )?;
+        Ok(state.indexed_files.len())
+    })();
+    let _ = tx.send(match result {
+        Ok(total_sessions) => IndexMsg::Done { total_sessions },
+        Err(e) => IndexMsg::Error(format!("Indexing failed: {e:#}")),
     });
 }
 
@@ -634,6 +631,7 @@ mod tests {
             results: Vec::new(),
             selected: 0,
             list_scroll: 0,
+            preview: PreviewCache::default(),
             preview_scroll: 0,
             focused_message: None,
             expanded_messages: HashSet::new(),

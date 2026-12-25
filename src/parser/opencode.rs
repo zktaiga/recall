@@ -1,7 +1,7 @@
 use crate::session::{Message, Role, Session, SessionSource};
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -67,12 +67,22 @@ pub struct OpenCodeParser;
 impl SessionParser for OpenCodeParser {
     fn can_parse(path: &Path) -> bool {
         // OpenCode sessions are in ~/.local/share/opencode/storage/session/
-        path.to_str()
-            .map(|s| s.contains(".local/share/opencode/storage/session"))
-            .unwrap_or(false)
+        path.extension().is_some_and(|ext| ext == "json")
+            && path
+                .ancestors()
+                .any(|dir| dir.ends_with(".local/share/opencode/storage/session"))
     }
 
     fn parse_file(path: &Path) -> Result<Session> {
+        Self::parse_tracked(path, &mut |_| Ok(()))
+    }
+}
+
+impl OpenCodeParser {
+    pub(crate) fn parse_tracked(
+        path: &Path,
+        observe: &mut dyn FnMut(&Path) -> Result<()>,
+    ) -> Result<Session> {
         // 1. Read session JSON
         let file = File::open(path).context("Failed to open session file")?;
         let reader = BufReader::new(file);
@@ -88,68 +98,43 @@ impl SessionParser for OpenCodeParser {
         let mut latest_timestamp: Option<DateTime<Utc>> = None;
         let mut cwd: Option<String> = session.directory.clone();
 
-        if message_dir.exists() {
-            // Collect and sort message files by creation time
-            let mut msg_entries: Vec<(PathBuf, OpenCodeMessage)> = Vec::new();
+        let mut entries: Vec<OpenCodeMessage> = read_json_files(&message_dir, observe)?;
+        entries.sort_by_key(|msg| msg.time.as_ref().map_or(0, |t| t.created));
+        for msg in entries {
+            // Get timestamp
+            let timestamp = msg
+                .time
+                .as_ref()
+                .map(|t| millis_to_datetime(t.created))
+                .unwrap_or_else(Utc::now);
 
-            if let Ok(entries) = std::fs::read_dir(&message_dir) {
-                for entry in entries.flatten() {
-                    let msg_path = entry.path();
-                    if msg_path.extension().map(|e| e == "json").unwrap_or(false) {
-                        if let Ok(file) = File::open(&msg_path) {
-                            let reader = BufReader::new(file);
-                            if let Ok(msg) = serde_json::from_reader::<_, OpenCodeMessage>(reader) {
-                                msg_entries.push((msg_path, msg));
-                            }
-                        }
-                    }
+            // Update latest timestamp
+            if latest_timestamp.is_none() || timestamp > latest_timestamp.unwrap() {
+                latest_timestamp = Some(timestamp);
+            }
+
+            // Get cwd from message path info if available
+            if cwd.is_none() {
+                if let Some(path_info) = &msg.path {
+                    cwd = path_info.cwd.clone();
                 }
             }
 
-            // Sort by creation time
-            msg_entries.sort_by(|a, b| {
-                let time_a = a.1.time.as_ref().map(|t| t.created).unwrap_or(0);
-                let time_b = b.1.time.as_ref().map(|t| t.created).unwrap_or(0);
-                time_a.cmp(&time_b)
-            });
+            // Determine role
+            let role = match msg.role.as_str() {
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                _ => continue, // Skip unknown roles
+            };
 
-            // Process each message
-            for (_msg_path, msg) in msg_entries {
-                // Get timestamp
-                let timestamp = msg
-                    .time
-                    .as_ref()
-                    .map(|t| millis_to_datetime(t.created))
-                    .unwrap_or_else(Utc::now);
-
-                // Update latest timestamp
-                if latest_timestamp.is_none() || timestamp > latest_timestamp.unwrap() {
-                    latest_timestamp = Some(timestamp);
-                }
-
-                // Get cwd from message path info if available
-                if cwd.is_none() {
-                    if let Some(path_info) = &msg.path {
-                        cwd = path_info.cwd.clone();
-                    }
-                }
-
-                // Determine role
-                let role = match msg.role.as_str() {
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    _ => continue, // Skip unknown roles
-                };
-
-                // Read parts for this message
-                let content = read_message_parts(&storage_root, &msg.id);
-                if !content.is_empty() {
-                    messages.push(Message {
-                        role,
-                        content,
-                        timestamp,
-                    });
-                }
+            // Read parts for this message
+            let content = read_message_parts(&storage_root, &msg.id, observe)?;
+            if !content.is_empty() {
+                messages.push(Message {
+                    role,
+                    content,
+                    timestamp,
+                });
             }
         }
 
@@ -184,56 +169,54 @@ fn get_storage_root(session_path: &Path) -> Option<PathBuf> {
 
 /// Convert milliseconds timestamp to DateTime<Utc>
 fn millis_to_datetime(millis: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(millis).single().unwrap_or_else(Utc::now)
+    Utc.timestamp_millis_opt(millis)
+        .single()
+        .unwrap_or_else(Utc::now)
 }
 
-/// Read all text parts for a message and concatenate them
-fn read_message_parts(storage_root: &Path, message_id: &str) -> String {
-    let parts_dir = storage_root.join("part").join(message_id);
-    let mut texts: Vec<String> = Vec::new();
-
-    if !parts_dir.exists() {
-        return String::new();
-    }
-
-    // Read all part files
-    let mut part_entries: Vec<(String, OpenCodePart)> = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(&parts_dir) {
-        for entry in entries.flatten() {
-            let part_path = entry.path();
-            if part_path.extension().map(|e| e == "json").unwrap_or(false) {
-                if let Ok(file) = File::open(&part_path) {
-                    let reader = BufReader::new(file);
-                    if let Ok(part) = serde_json::from_reader::<_, OpenCodePart>(reader) {
-                        let filename = part_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        part_entries.push((filename, part));
-                    }
-                }
-            }
+/// Observe directories too: new children (including the first) invalidate a snapshot.
+fn read_json_files<T: DeserializeOwned>(
+    dir: &Path,
+    observe: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<Vec<T>> {
+    observe(dir)?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
         }
     }
+    // Part IDs are sortable. Don't silently index a partial read on I/O errors.
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            observe(&path)?;
+            Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+        })
+        .collect()
+}
 
-    // Sort by filename to maintain order (prt_* IDs are sortable)
-    part_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Extract text from text parts only
-    for (_filename, part) in part_entries {
-        if part.part_type == "text" {
-            if let Some(text) = part.text {
-                if !text.is_empty() {
-                    texts.push(text);
-                }
-            }
-        }
-        // Skip step-start, step-finish, tool parts (per user preference)
-    }
-
-    texts.join("\n")
+fn read_message_parts(
+    storage_root: &Path,
+    message_id: &str,
+    observe: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<String> {
+    let parts: Vec<OpenCodePart> =
+        read_json_files(&storage_root.join("part").join(message_id), observe)?;
+    let texts: Vec<_> = parts
+        .into_iter()
+        .filter(|part| part.part_type == "text")
+        .filter_map(|part| part.text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    Ok(texts.join("\n"))
 }
 
 #[cfg(test)]
@@ -265,45 +248,7 @@ mod tests {
         let root = get_storage_root(path);
         assert_eq!(
             root,
-            Some(PathBuf::from(
-                "/home/user/.local/share/opencode/storage"
-            ))
+            Some(PathBuf::from("/home/user/.local/share/opencode/storage"))
         );
-    }
-}
-
-#[cfg(test)]
-mod real_data_tests {
-    use super::*;
-    
-    #[test]
-    #[ignore] // Run with: cargo test test_parse_real_opencode -- --ignored --nocapture
-    fn test_parse_real_opencode() {
-        let home = std::env::var("HOME").unwrap();
-        let session_path = format!("{}/.local/share/opencode/storage/session/global/ses_5675050f7ffeivkIg0jm0b0D30.json", home);
-        let path = std::path::Path::new(&session_path);
-        
-        println!("Testing path: {}", session_path);
-        println!("Path exists: {}", path.exists());
-        
-        if path.exists() {
-            match OpenCodeParser::parse_file(path) {
-                Ok(session) => {
-                    println!("Parsed session: {}", session.id);
-                    println!("  Source: {:?}", session.source);
-                    println!("  CWD: {}", session.cwd);
-                    println!("  Messages: {}", session.messages.len());
-                    for (i, msg) in session.messages.iter().enumerate() {
-                        println!("  Message {}: {:?} - {} chars", i, msg.role, msg.content.len());
-                        if !msg.content.is_empty() {
-                            let preview: String = msg.content.chars().take(100).collect();
-                            println!("    Preview: {}...", preview);
-                        }
-                    }
-                    assert!(!session.messages.is_empty(), "Should have messages");
-                }
-                Err(e) => panic!("Error parsing: {}", e),
-            }
-        }
     }
 }

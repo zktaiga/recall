@@ -1,6 +1,6 @@
 //! Synchronous indexing for CLI mode
 
-use super::indexer::{discover_and_sort_files, index_files, IndexProgress};
+use super::indexer::{Changes, IndexProgress};
 use super::schema::default_index_path;
 use super::state::IndexState;
 use super::SessionIndex;
@@ -20,29 +20,11 @@ pub fn ensure_index_fresh(index: &SessionIndex) -> Result<()> {
 
     let mut state = IndexState::load(&state_path)?;
 
-    // Discover all session files
-    let files = discover_and_sort_files();
-
-    // Find files that need indexing
-    let files_to_index: Vec<_> = files
-        .iter()
-        .filter(|f| state.needs_reindex(f))
-        .cloned()
-        .collect();
-
-    let total = files_to_index.len();
-    if total == 0 {
-        // Nothing to index, we're fresh
+    let mut changes = Changes::scan(&state, crate::parser::session_home().as_deref(), false);
+    if changes.is_empty() {
         return Ok(());
     }
-
-    eprintln!(
-        "Indexing {} session{}...",
-        total,
-        if total == 1 { "" } else { "s" }
-    );
-
-    let mut writer = index.writer()?;
+    let total = changes.updated.len();
 
     // Progress callback prints to stderr
     let on_progress = Box::new(|p: IndexProgress| {
@@ -50,22 +32,13 @@ pub fn ensure_index_fresh(index: &SessionIndex) -> Result<()> {
         let _ = std::io::stderr().flush();
     });
 
-    index_files(
-        index,
-        &mut writer,
-        &mut state,
-        &files_to_index,
-        Some(on_progress),
-        None, // No reload callback for sync mode
-    )?;
-
-    state.save(&state_path)?;
-
-    // Clear progress line and print completion
+    let indexed = changes.apply(index, &mut state, &state_path, Some(on_progress), None)?;
     eprintln!(
-        "\rIndexed {} session{}.    ",
-        total,
-        if total == 1 { "" } else { "s" }
+        "\rIndexed {} session{}; skipped {}; removed {}.    ",
+        indexed,
+        if indexed == 1 { "" } else { "s" },
+        total - indexed,
+        changes.removed.len(),
     );
 
     // Reload index to see new data

@@ -10,7 +10,7 @@ pub use opencode::OpenCodeParser;
 
 use crate::session::{Message, Session};
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Join consecutive messages from the same role into single messages.
 /// Uses the latest timestamp when joining.
@@ -38,89 +38,68 @@ pub trait SessionParser {
     fn can_parse(path: &Path) -> bool;
 }
 
-/// Discover all session files from Claude Code, Codex CLI, and Factory
-pub fn discover_session_files() -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
+/// Resolve this before starting a worker: the caller may change its environment.
+pub(crate) fn session_home() -> Option<PathBuf> {
+    std::env::var_os("RECALL_HOME_OVERRIDE")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+}
 
-    // Allow override for testing
-    let home = std::env::var("RECALL_HOME_OVERRIDE")
-        .map(std::path::PathBuf::from)
-        .ok()
-        .or_else(dirs::home_dir);
+pub fn discover_session_files() -> Vec<PathBuf> {
+    discover_in(session_home().as_deref()).files
+}
 
-    if let Some(home) = home {
-        // Claude Code: ~/.claude/projects/*/*.jsonl
-        let claude_dir = home.join(".claude/projects");
-        if claude_dir.exists() {
-            if let Ok(projects) = std::fs::read_dir(&claude_dir) {
-                for project in projects.flatten() {
-                    if let Ok(sessions) = std::fs::read_dir(project.path()) {
-                        for session in sessions.flatten() {
-                            let path = session.path();
-                            if path.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                                // Skip agent sidechain files (internal subagent conversations)
-                                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                                    if name.starts_with("agent-") {
-                                        continue;
-                                    }
-                                }
-                                files.push(path);
-                            }
-                        }
-                    }
-                }
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub files: Vec<PathBuf>,
+    /// A missing or partially unreadable source is not evidence of deletion.
+    pub complete_roots: Vec<PathBuf>,
+}
+
+pub(crate) fn discover_in(home: Option<&Path>) -> Discovery {
+    let mut scan = Discovery::default();
+    let Some(home) = home else { return scan };
+    for subdir in [
+        ".claude/projects",
+        ".codex/sessions",
+        ".factory/sessions",
+        ".local/share/opencode/storage/session",
+    ] {
+        let root = home.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        let claude = subdir == ".claude/projects";
+        let opencode = subdir.starts_with(".local/");
+        let mut walk = walkdir::WalkDir::new(&root).min_depth(1);
+        if claude {
+            // Claude projects may be symlinks. Do not recurse into subagents.
+            walk = walk.min_depth(2).max_depth(2).follow_links(true);
+        }
+        let mut complete = true;
+        for entry in walk {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            let matches = if opencode {
+                name.starts_with("ses_") && name.ends_with(".json")
+            } else {
+                name.ends_with(".jsonl") && !(claude && name.starts_with("agent-"))
+            };
+            if matches {
+                scan.files.push(entry.into_path());
             }
         }
-
-        // Codex CLI: ~/.codex/sessions/**/*.jsonl
-        let codex_dir = home.join(".codex/sessions");
-        if codex_dir.exists() {
-            for entry in walkdir::WalkDir::new(&codex_dir)
-                .into_iter()
-                .flatten()
-            {
-                let path = entry.path();
-                if path.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                    files.push(path.to_path_buf());
-                }
-            }
-        }
-
-        // Factory: ~/.factory/sessions/**/*.jsonl
-        let factory_dir = home.join(".factory/sessions");
-        if factory_dir.exists() {
-            for entry in walkdir::WalkDir::new(&factory_dir)
-                .into_iter()
-                .flatten()
-            {
-                let path = entry.path();
-                if path.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                    files.push(path.to_path_buf());
-                }
-            }
-        }
-
-        // OpenCode: ~/.local/share/opencode/storage/session/**/*.json
-        let opencode_dir = home.join(".local/share/opencode/storage/session");
-        if opencode_dir.exists() {
-            for entry in walkdir::WalkDir::new(&opencode_dir)
-                .into_iter()
-                .flatten()
-            {
-                let path = entry.path();
-                if path.extension().map(|e| e == "json").unwrap_or(false) {
-                    // Only include session files (ses_*.json)
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with("ses_") {
-                            files.push(path.to_path_buf());
-                        }
-                    }
-                }
-            }
+        if complete {
+            scan.complete_roots.push(root);
         }
     }
-
-    files
+    scan
 }
 
 /// Parse a session file, auto-detecting the format
