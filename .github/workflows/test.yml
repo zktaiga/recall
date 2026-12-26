@@ -2,7 +2,7 @@ name: Test
 
 on:
   push:
-    branches: [main, fix/refresh-index-and-preview]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -10,9 +10,6 @@ permissions:
 
 jobs:
   test:
-    if: >-
-      github.event_name != 'push' || github.ref_name == 'main' ||
-      (github.repository == 'zktaiga/recall' && github.event.before == 'e05405cd60231aa967ee6dd30d416a09268cb325')
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
