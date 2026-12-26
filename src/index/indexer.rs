@@ -84,10 +84,19 @@ impl Changes {
             return Ok(0);
         }
         let mut writer = index.writer()?;
+        // A different refresh may have committed between our scan and this
+        // lock. Never overwrite its checkpoint with the pre-scan snapshot.
+        *state = IndexState::load(state_path)?;
         // Confirm only after obtaining the writer: a source may have gone
         // offline, or the file may have been recreated since discovery.
-        self.removed
-            .retain(|(path, root)| root.is_dir() && matches!(path.try_exists(), Ok(false)));
+        self.removed.retain(|(path, root)| {
+            state.indexed_files.contains_key(path)
+                && root.is_dir()
+                && matches!(path.try_exists(), Ok(false))
+        });
+        if self.is_empty() {
+            return Ok(0);
+        }
         if !self.removed.is_empty() {
             commit_batch(&mut writer, |writer| {
                 for (path, _) in &self.removed {
@@ -238,7 +247,19 @@ mod refresh_tests {
         assert_eq!(refresh()?, 0);
         assert_eq!(index.search("replacement", 1)?.len(), 1);
         fs::rename(unavailable, root)?;
+
+        // A stale deletion-only plan must not drop a later writer's checkpoint.
+        let mut stale = Changes::scan(&state, Some(home.path()), false);
+        assert_eq!(stale.removed.len(), 1);
+        let sibling = root.join("sibling.jsonl");
+        fs::write(&sibling, FIRST)?;
+        assert_eq!(refresh()?, 1);
+        stale.apply(&index, &mut state, &checkpoint, None, None)?;
+        assert!(stale.removed.is_empty());
+        assert!(state.indexed_files.contains_key(&sibling));
+        fs::remove_file(sibling)?;
         assert_eq!(refresh()?, 0);
+        assert!(index.search("oldmarker", 1)?.is_empty());
         assert!(index.search("replacement", 1)?.is_empty());
         assert!(IndexState::load(&checkpoint)?.indexed_files.is_empty());
         Ok(())
