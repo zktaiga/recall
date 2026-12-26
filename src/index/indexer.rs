@@ -300,18 +300,31 @@ mod refresh_tests {
         let file = fixture(home.path());
         let other = file.with_file_name("another.jsonl");
         fs::copy(&file, &other)?;
+        // Alternating roles keep the parser from coalescing adjacent messages.
+        let assistant = FIRST.replace("\"user\"", "\"assistant\"");
+        fs::write(&file, format!("{FIRST}\n{assistant}\n").repeat(50))?;
         let mut preview = PreviewCache::default();
         let mut loads = 0;
-        for path in std::iter::repeat_n(&file, 100).chain([&other, &file]) {
+        for _ in 0..100 {
+            let uncached = parser::parse_session_file(&file)?;
+            assert_eq!(uncached.messages.len(), 100);
             let session = preview
-                .get_or_load(path, |path| {
+                .get_or_load(&file, |path| {
                     loads += 1;
                     FileState::parse(path)
                 })
                 .unwrap();
+            assert_eq!(session.messages.len(), uncached.messages.len());
+            for (cached, direct) in session.messages.iter().zip(&uncached.messages) {
+                assert_eq!(cached.role, direct.role);
+                assert_eq!(cached.content, direct.content);
+            }
+        }
+        assert_eq!(loads, 1);
+        for path in [&other, &file] {
+            let session = preview.get_or_load(path, FileState::parse).unwrap();
             assert_eq!(session.file_path, *path);
         }
-        assert_eq!(loads, 3);
         fs::write(&file, format!("{FIRST}\n{FIRST}"))?;
         let session = preview.get_or_load(&file, FileState::parse).unwrap();
         assert_eq!(session.messages[0].content, "oldmarker\n\noldmarker");
@@ -347,8 +360,10 @@ mod refresh_tests {
         fs::write(&part, r#"{"type":"text","id":"prt_demo","text":"revised"}"#)?;
         assert!(!saved.is_current(&file));
         assert_eq!(FileState::parse(&file)?.1.messages[0].content, "revised");
-        fs::write(part, "{")?;
+        fs::write(part.with_file_name("prt_incomplete.json"), "{")?;
         assert!(FileState::parse(&file).is_err());
+        let readable = parser::parse_session_file(&file)?;
+        assert_eq!(readable.messages[0].content, "revised");
         Ok(())
     }
 }

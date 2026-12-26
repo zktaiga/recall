@@ -316,9 +316,9 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
 
 /// Clear the index cache directory
 fn clear_index_cache() {
-    let cache_dir = std::env::var("RECALL_HOME_OVERRIDE")
+    let cache_dir = std::env::var_os("RECALL_HOME_OVERRIDE")
         .map(|h| std::path::PathBuf::from(h).join(".cache").join("recall"))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             dirs::cache_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("recall")

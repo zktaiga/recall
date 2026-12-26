@@ -64,6 +64,10 @@ struct OpenCodePart {
 
 pub struct OpenCodeParser;
 
+// Only tracked reads (index and cached previews) require a complete snapshot.
+// Direct reads and resume should still work with a damaged sibling file.
+type Observer<'a> = Option<&'a mut dyn FnMut(&Path) -> Result<()>>;
+
 impl SessionParser for OpenCodeParser {
     fn can_parse(path: &Path) -> bool {
         // OpenCode sessions are in ~/.local/share/opencode/storage/session/
@@ -74,15 +78,12 @@ impl SessionParser for OpenCodeParser {
     }
 
     fn parse_file(path: &Path) -> Result<Session> {
-        Self::parse_tracked(path, &mut |_| Ok(()))
+        Self::parse_tracked(path, None)
     }
 }
 
 impl OpenCodeParser {
-    pub(crate) fn parse_tracked(
-        path: &Path,
-        observe: &mut dyn FnMut(&Path) -> Result<()>,
-    ) -> Result<Session> {
+    pub(crate) fn parse_tracked(path: &Path, mut observe: Observer<'_>) -> Result<Session> {
         // 1. Read session JSON
         let file = File::open(path).context("Failed to open session file")?;
         let reader = BufReader::new(file);
@@ -98,7 +99,7 @@ impl OpenCodeParser {
         let mut latest_timestamp: Option<DateTime<Utc>> = None;
         let mut cwd: Option<String> = session.directory.clone();
 
-        let mut entries: Vec<OpenCodeMessage> = read_json_files(&message_dir, observe)?;
+        let mut entries: Vec<OpenCodeMessage> = read_json_files(&message_dir, &mut observe)?;
         entries.sort_by_key(|msg| msg.time.as_ref().map_or(0, |t| t.created));
         for msg in entries {
             // Get timestamp
@@ -128,7 +129,7 @@ impl OpenCodeParser {
             };
 
             // Read parts for this message
-            let content = read_message_parts(&storage_root, &msg.id, observe)?;
+            let content = read_message_parts(&storage_root, &msg.id, &mut observe)?;
             if !content.is_empty() {
                 messages.push(Message {
                     role,
@@ -175,38 +176,49 @@ fn millis_to_datetime(millis: i64) -> DateTime<Utc> {
 }
 
 /// Observe directories too: new children (including the first) invalidate a snapshot.
-fn read_json_files<T: DeserializeOwned>(
-    dir: &Path,
-    observe: &mut dyn FnMut(&Path) -> Result<()>,
-) -> Result<Vec<T>> {
-    observe(dir)?;
+fn read_json_files<T: DeserializeOwned>(dir: &Path, observe: &mut Observer<'_>) -> Result<Vec<T>> {
+    if let Some(observe) = observe {
+        observe(dir)?;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if observe.is_none() || e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new())
+        }
         Err(e) => return Err(e.into()),
     };
     let mut paths = Vec::new();
     for entry in entries {
-        let path = entry?.path();
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(_) if observe.is_none() => continue,
+            Err(e) => return Err(e.into()),
+        };
         if path.extension().is_some_and(|ext| ext == "json") {
             paths.push(path);
         }
     }
     // Part IDs are sortable. Don't silently index a partial read on I/O errors.
     paths.sort();
-    paths
-        .into_iter()
-        .map(|path| {
+    let read = |path: &Path| -> Result<T> {
+        Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+    };
+    let mut values = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(observe) = observe {
             observe(&path)?;
-            Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
-        })
-        .collect()
+            values.push(read(&path)?);
+        } else if let Ok(value) = read(&path) {
+            values.push(value);
+        }
+    }
+    Ok(values)
 }
 
 fn read_message_parts(
     storage_root: &Path,
     message_id: &str,
-    observe: &mut dyn FnMut(&Path) -> Result<()>,
+    observe: &mut Observer<'_>,
 ) -> Result<String> {
     let parts: Vec<OpenCodePart> =
         read_json_files(&storage_root.join("part").join(message_id), observe)?;

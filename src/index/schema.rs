@@ -9,9 +9,9 @@ use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy};
 
 /// Get the default cache directory for the index
 pub fn default_index_path() -> PathBuf {
-    std::env::var("RECALL_HOME_OVERRIDE")
+    std::env::var_os("RECALL_HOME_OVERRIDE")
         .map(|h| PathBuf::from(h).join(".cache").join("recall").join("index"))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             dirs::cache_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("recall")

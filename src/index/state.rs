@@ -66,10 +66,13 @@ impl FileState {
     pub(crate) fn parse(path: &Path) -> Result<(Self, Session)> {
         let mut version = Self::new(stamp(path)?.context("Session disappeared")?);
         let session = if OpenCodeParser::can_parse(path) {
-            OpenCodeParser::parse_tracked(path, &mut |child| {
-                version.dependencies.push((child.to_owned(), stamp(child)?));
-                Ok(())
-            })?
+            OpenCodeParser::parse_tracked(
+                path,
+                Some(&mut |child| {
+                    version.dependencies.push((child.to_owned(), stamp(child)?));
+                    Ok(())
+                }),
+            )?
         } else {
             parser::parse_session_file(path)?
         };

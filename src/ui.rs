@@ -58,6 +58,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if app.results.is_empty() {
         app.preview = Default::default();
         app.preview_message_count = 0;
+        app.focused_message_expandable = false;
+        app.preview_scrollable = false;
         app.message_line_ranges.clear();
         render_results_list(frame, app, content_with_padding[1]);
     } else {
