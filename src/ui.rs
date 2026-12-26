@@ -56,6 +56,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     // When no results, use full width for the hint message
     if app.results.is_empty() {
+        app.preview = Default::default();
+        app.preview_message_count = 0;
+        app.focused_message_expandable = false;
+        app.preview_scrollable = false;
+        app.message_line_ranges.clear();
         render_results_list(frame, app, content_with_padding[1]);
     } else {
         // Two-pane layout: 40% results, 2 space padding, 60% preview
@@ -315,13 +320,15 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let matched_message_index = result.matched_message_index;
     let match_fragment = result.match_fragment.clone();
 
-    // Load the full session for preview
-    let session = match crate::parser::parse_session_file(&file_path) {
-        Ok(s) => s,
-        Err(_) => {
-            app.message_line_ranges.clear();
-            return;
-        }
+    app.focused_message_expandable = false;
+    let Some(session) = app
+        .preview
+        .get_or_load(&file_path, crate::index::FileState::parse)
+    else {
+        app.preview_message_count = 0;
+        app.preview_scrollable = false;
+        app.message_line_ranges.clear();
+        return;
     };
 
     // Store message count for navigation

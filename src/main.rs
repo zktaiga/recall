@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use recall::{app::App, session, session::SessionSource, tui, ui};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod cli;
 
@@ -184,15 +184,18 @@ fn run(terminal: &mut tui::Tui, app: &mut App) -> Result<()> {
     let mut last_click: Option<(std::time::Instant, u16, u16)> = None;
     const DOUBLE_CLICK_MS: u128 = 400;
 
+    let mut redraw = true;
+    let mut last_draw = Instant::now();
     loop {
-        // Poll for indexing updates
-        app.poll_index_updates();
-
-        // Check for debounced search
-        app.maybe_search();
-
-        // Render
-        terminal.draw(|frame| ui::render(frame, app))?;
+        // Always service both queues, even when a redraw is already pending.
+        redraw |= app.poll_index_updates();
+        redraw |= app.maybe_search();
+        // Refresh external edits and relative timestamps during idle periods.
+        if redraw || last_draw.elapsed() >= Duration::from_secs(1) {
+            terminal.draw(|frame| ui::render(frame, app))?;
+            last_draw = Instant::now();
+            redraw = false;
+        }
 
         // Check for exit conditions
         if app.should_quit || app.should_resume.is_some() || app.should_copy.is_some() {
@@ -252,10 +255,12 @@ fn run(terminal: &mut tui::Tui, app: &mut App) -> Result<()> {
                             }
                         }
                     }
-                    _ => {}
+                    _ => continue,
                 },
-                _ => {}
+                Event::Resize(..) | Event::FocusGained => {}
+                _ => continue,
             }
+            redraw = true;
         }
 
         // Small sleep to prevent busy loop
@@ -311,9 +316,9 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
 
 /// Clear the index cache directory
 fn clear_index_cache() {
-    let cache_dir = std::env::var("RECALL_HOME_OVERRIDE")
+    let cache_dir = std::env::var_os("RECALL_HOME_OVERRIDE")
         .map(|h| std::path::PathBuf::from(h).join(".cache").join("recall"))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             dirs::cache_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("recall")
